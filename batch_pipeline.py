@@ -89,6 +89,34 @@ def load_batch_to_rds(cleaned):
 
     return len(rows)
 
+def load_historical_sample(sample_size=10000):
+    import pandas as pd
+    from sqlalchemy import text
+    from database.db_config import get_db_engine
+
+    started = perf_counter()
+    engine = get_db_engine()
+
+    try:
+        query = text("""
+            SELECT *
+            FROM cleaned_fraud_data
+            ORDER BY RAND(42)
+            LIMIT :sample_size
+        """)
+
+        df = pd.read_sql(
+            query,
+            con=engine,
+            params={"sample_size": sample_size}
+        )
+    finally:
+        engine.dispose()
+
+    print(f"Retrieved {len(df):,} records from RDS.")
+    print(f"Retrieval took {perf_counter() - started:.1f}s.")
+
+    return df
 
 def _run_model_module(module_name, func_name, df, batch_tag):
     import importlib
@@ -146,5 +174,19 @@ if __name__ == "__main__":
         if cleaned.empty or existing_orders != len(cleaned):
             raise SystemExit("Retraining requires a nonempty batch already loaded in RDS.")
 
-        retrain_models(cleaned, batch_tag=args.batch_tag)
+        import pandas as pd
+
+        historical = load_historical_sample()
+
+        training_data = pd.concat(
+            [historical, cleaned],
+            ignore_index=True
+        ).drop_duplicates(
+            subset=["country_code", "order_id"],
+            keep="last"
+        )
+
+        print(f"Training on {len(training_data):,} combined records.")
+
+        retrain_models(training_data, batch_tag=args.batch_tag)
         print(f"Pipeline finished in {perf_counter() - pipeline_started:.1f}s.")
