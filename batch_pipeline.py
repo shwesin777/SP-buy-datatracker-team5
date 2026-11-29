@@ -60,20 +60,38 @@ def count_existing_orders(cleaned):
         engine.dispose()
 
 
+
 def load_batch_to_rds(cleaned):
     from database.db_config import get_db_engine
+    from sqlalchemy.dialects.mysql import insert
+
+    def upsert_rows(table, conn, keys, data_iter):
+        data = [dict(zip(keys, row)) for row in data_iter]
+
+        stmt = insert(table.table).values(data)
+
+        update_columns = {
+            key: stmt.inserted[key]
+            for key in keys
+            if key not in ["country_code", "order_id"]
+        }
+
+        stmt = stmt.on_duplicate_key_update(**update_columns)
+
+        return conn.execute(stmt).rowcount
 
     rows = cleaned.copy()
 
-    # MySQL DATETIME stores values without a timezone. The cleaner uses UTC.
+    # MySQL DATETIME stores values without a timezone.
     for column in ("order_date", "first_order_datetime"):
         rows[column] = rows[column].dt.tz_convert(None)
 
-    # Store boolean flags as 0 or 1 and preserve missing values as NULL.
+    # Store boolean flags as 0 or 1.
     for column in rows.select_dtypes(include=["bool", "boolean"]):
         rows[column] = rows[column].astype("Int8")
 
     engine = get_db_engine()
+
     try:
         with engine.begin() as connection:
             rows.to_sql(
@@ -81,7 +99,7 @@ def load_batch_to_rds(cleaned):
                 con=connection,
                 if_exists="append",
                 index=False,
-                method="multi",
+                method=upsert_rows,
                 chunksize=2000,
             )
     finally:
@@ -89,6 +107,35 @@ def load_batch_to_rds(cleaned):
 
     return len(rows)
 
+
+def load_historical_sample(sample_size=10000):
+    import pandas as pd
+    from sqlalchemy import text
+    from database.db_config import get_db_engine
+
+    started = perf_counter()
+    engine = get_db_engine()
+
+    try:
+        query = text("""
+            SELECT *
+            FROM cleaned_fraud_data
+            ORDER BY RAND(42)
+            LIMIT :sample_size
+        """)
+
+        df = pd.read_sql(
+            query,
+            con=engine,
+            params={"sample_size": sample_size}
+        )
+    finally:
+        engine.dispose()
+
+    print(f"Retrieved {len(df):,} records from RDS.")
+    print(f"Retrieval took {perf_counter() - started:.1f}s.")
+
+    return df
 
 def _run_model_module(module_name, func_name, df, batch_tag):
     import importlib
@@ -102,9 +149,35 @@ def retrain_models(df, batch_tag="batch_etl"):
     os.environ["DATA_BATCH_TAG"] = batch_tag
     os.environ["PYTHONUTF8"] = "1"
 
+    
+    import numpy as np
+    import pandas as pd
+
     model_df = df.copy()
-    for col in model_df.select_dtypes(include=["boolean", "Int8", "Int16", "Int32", "Int64", "Float32", "Float64"]).columns:
-        model_df[col] = model_df[col].astype("float64")
+
+    non_numeric = {
+        "country_code",
+        "order_id",
+        "customer_id",
+        "collect_type",
+        "payment_method",
+        "order_date",
+        "first_order_datetime",
+    }
+
+    for col in model_df.columns:
+        if col not in non_numeric:
+            model_df[col] = pd.to_numeric(
+                model_df[col], errors="raise"
+            ).astype("float64")
+        elif col not in {"order_date", "first_order_datetime"}:
+            model_df[col] = model_df[col].astype(object)
+            model_df[col] = model_df[col].where(
+                model_df[col].notna(), np.nan
+            )
+
+    model_df = model_df.replace([np.inf, -np.inf], np.nan)
+
 
     models_to_run = [
         ("train_ernest", "train_ernest"),
@@ -146,5 +219,19 @@ if __name__ == "__main__":
         if cleaned.empty or existing_orders != len(cleaned):
             raise SystemExit("Retraining requires a nonempty batch already loaded in RDS.")
 
-        retrain_models(cleaned, batch_tag=args.batch_tag)
+        import pandas as pd
+
+        historical = load_historical_sample()
+
+        training_data = pd.concat(
+            [historical, cleaned],
+            ignore_index=True
+        ).drop_duplicates(
+            subset=["country_code", "order_id"],
+            keep="last"
+        )
+
+        print(f"Training on {len(training_data):,} combined records.")
+
+        retrain_models(training_data, batch_tag=args.batch_tag)
         print(f"Pipeline finished in {perf_counter() - pipeline_started:.1f}s.")
